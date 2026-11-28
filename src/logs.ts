@@ -1,40 +1,45 @@
 // Checks an eth_getLogs answer against the logs of receipts that matched their block's hash:
 // every log the filter selects must be there, unchanged, and nothing else.
 
-import type { Fetched } from "./audit.ts";
-import type { Log } from "./rpc.ts";
+import type { Log, Receipt } from "./rpc.ts";
 
-export interface LogsResult {
-  /** The addresses asked for; none means every log. */
-  addresses: string[];
-  expected: number;
-  served: number;
-  /** Logs the receipts have and eth_getLogs left out, as block:index. */
-  missing: string[];
-  /** Logs eth_getLogs gave that no checked receipt has. */
-  extra: string[];
-  /** Logs at the same place whose address, topics, data or transaction differ. */
-  changed: string[];
+/** Where a log sits: its block and its index there. */
+export interface LogPlace {
+  blockHash: string;
+  logIndex: number;
 }
 
-const place = (log: Log) => `${log.blockHash}:${Number(log.logIndex)}`;
-const same = (a: Log, b: Log) => a.address.toLowerCase() === b.address.toLowerCase() && a.data === b.data && a.transactionHash === b.transactionHash && a.topics.join() === b.topics.join();
+export interface LogsResult {
+  expected: number;
+  served: number;
+  /** Logs the receipts have and eth_getLogs left out. */
+  missing: LogPlace[];
+  /** Logs eth_getLogs gave that no checked receipt has, or gave twice. */
+  extra: LogPlace[];
+  /** Logs at the same place that differ: in address, topics, data, transaction or block number, or marked removed. */
+  changed: LogPlace[];
+}
 
-/** `served` is what eth_getLogs returned for the fetched blocks' range and `addresses`. */
-export function checkLogs(fetched: Fetched[], addresses: string[], served: Log[]): LogsResult {
+const place = (log: Log): LogPlace => ({ blockHash: log.blockHash.toLowerCase(), logIndex: Number(log.logIndex) });
+const key = (log: Log) => `${log.blockHash.toLowerCase()}:${Number(log.logIndex)}`;
+/** All of a log but its place: hex in lowercase and numbers as numbers, as the roots decode them. */
+const content = (log: Log) => JSON.stringify([log.address, log.data, ...log.topics, log.transactionHash].map((h) => h.toLowerCase()).concat([String(Number(log.transactionIndex)), String(Number(log.blockNumber)), String(log.topics.length), String(log.removed === true)]));
+
+/** `served` is eth_getLogs' answer for these receipts' blocks and `addresses`, every address when there are none. */
+export function checkLogs(receipts: Receipt[], addresses: string[], served: Log[]): LogsResult {
   const wanted = new Set(addresses.map((a) => a.toLowerCase()));
-  const expected = new Map<string, Log>();
-  for (const { receipts } of fetched) for (const r of receipts) for (const log of r.logs) if (!wanted.size || wanted.has(log.address.toLowerCase())) expected.set(place(log), log);
-  const result: LogsResult = { addresses, expected: expected.size, served: served.length, missing: [], extra: [], changed: [] };
+  const verified = new Map<string, Log>();
+  for (const r of receipts) for (const log of r.logs) if (!wanted.size || wanted.has(log.address.toLowerCase())) verified.set(key(log), log);
+  const result: LogsResult = { expected: verified.size, served: served.length, missing: [], extra: [], changed: [] };
   const seen = new Set<string>();
   for (const log of served) {
-    const key = place(log);
-    const mine = expected.get(key);
-    if (!mine || seen.has(key)) result.extra.push(key);
-    else if (!same(mine, log)) result.changed.push(key);
-    seen.add(key);
+    const at = key(log);
+    const receiptLog = verified.get(at);
+    if (!receiptLog || seen.has(at)) result.extra.push(place(log));
+    else if (content(receiptLog) !== content(log)) result.changed.push(place(log));
+    seen.add(at);
   }
-  for (const key of expected.keys()) if (!seen.has(key)) result.missing.push(key);
+  for (const [at, log] of verified) if (!seen.has(at)) result.missing.push(place(log));
   return result;
 }
 

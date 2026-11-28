@@ -13,6 +13,9 @@ export interface Log {
   transactionHash: string;
   transactionIndex: string;
   blockHash: string;
+  blockNumber: string;
+  /** eth_getLogs' mark for a log of a block that left the chain. */
+  removed?: boolean;
 }
 
 export interface Receipt {

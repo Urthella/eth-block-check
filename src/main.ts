@@ -5,7 +5,7 @@
 
 import { parseArgs } from "node:util";
 
-import { audit, collect, collectLogs, describe, exitCode } from "./audit.ts";
+import { audit, auditLogs, collect, describe, exitCode } from "./audit.ts";
 import { Rpc } from "./rpc.ts";
 
 const USAGE = "usage: eth-block-check [--rpc URL] [--block N|HASH|latest|finalized|safe] [--blocks N] [--logs [--address ADDRESS]...] [--json]";
@@ -48,7 +48,7 @@ async function main(): Promise<number> {
     const rpc = new Rpc(values.rpc);
     const fetched = await collect(rpc, block, count);
     const report = audit(fetched);
-    if (values.logs) report.logs = await collectLogs(rpc, fetched, values.address);
+    if (values.logs) report.logs = await auditLogs(rpc, fetched, report.blocks, values.address);
     console.log(values.json ? JSON.stringify(report, null, 2) : describe(report));
     return exitCode(report);
   } catch (error) {

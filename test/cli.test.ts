@@ -23,8 +23,11 @@ let badLog = false;
 let wrongParent = false;
 /** Answer with an empty body, as one public RPC does. */
 let empty = false;
-/** Leave the second log out of eth_getLogs' answer. */
-let dropLog = false;
+/** Leave this many logs, from the second on, out of eth_getLogs' answer. */
+let dropLogs = 0;
+/** Answer eth_getLogs with this error. */
+let logsError: string | undefined;
+let logsAsked = 0;
 
 const server = createServer(async (request, response) => {
   let body = "";
@@ -49,11 +52,13 @@ const server = createServer(async (request, response) => {
     return reply(receipts);
   }
   if (method === "eth_getLogs") {
+    logsAsked++;
+    if (logsError) return reply(null, logsError);
     const { fromBlock, toBlock, address } = params[0];
     const wanted = address?.map((a: string) => a.toLowerCase());
     const inRange = blocks.filter((b) => BigInt(b.block.number) >= BigInt(fromBlock) && BigInt(b.block.number) <= BigInt(toBlock));
     const logs = inRange.sort((a, b) => Number(BigInt(a.block.number) - BigInt(b.block.number))).flatMap((b) => b.receipts.flatMap((r) => r.logs)).filter((l) => !wanted || wanted.includes(l.address.toLowerCase()));
-    if (dropLog) logs.splice(1, 1);
+    logs.splice(1, dropLogs);
     return reply(logs);
   }
   reply(null, `the method ${method} does not exist`);
@@ -109,7 +114,8 @@ test("a parent that isn't the one asked for breaks the chain, exit 1", async () 
   }
 });
 
-const logsOf = (address?: string) => [prague, parent].flatMap((b) => b.receipts.flatMap((r) => r.logs)).filter((l) => !address || l.address === address);
+/** The two Prague blocks' logs, oldest first, as eth_getLogs serves them. */
+const logsOf = (address?: string) => [parent, prague].flatMap((b) => b.receipts.flatMap((r) => r.logs)).filter((l) => !address || l.address === address);
 
 test("--logs checks eth_getLogs over the blocks against their receipts, by address too", async () => {
   const every = await run("--blocks", "2", "--logs");
@@ -118,20 +124,52 @@ test("--logs checks eth_getLogs over the blocks against their receipts, by addre
   const address = logsOf()[0].address;
   const one = await run("--blocks", "2", "--logs", "--address", address.toUpperCase().replace("0X", "0x"), "--json");
   assert.equal(one.code, 0, one.stderr);
-  const { logs } = JSON.parse(one.stdout);
-  assert.deepEqual([logs.expected, logs.served, logs.missing, logs.extra, logs.changed], [logsOf(address).length, logsOf(address).length, [], [], []]);
+  const { result } = JSON.parse(one.stdout).logs;
+  assert.deepEqual([result.expected, result.served, result.missing, result.extra, result.changed], [logsOf(address).length, logsOf(address).length, [], [], []]);
 });
 
-test("a log eth_getLogs leaves out exits 1 and is named", async () => {
-  dropLog = true;
+test("logs eth_getLogs leaves out exit 1, the first five named", async () => {
+  dropLogs = 7;
   try {
     const { code, stdout } = await run("--blocks", "2", "--logs");
     assert.equal(code, 1, stdout);
-    const gone = [parent, prague].flatMap((b) => b.receipts.flatMap((r) => r.logs))[1];
-    assert.match(stdout, new RegExp(`logs match the receipts; 1 missing, 0 extra, 0 changed\n {4}missing: log ${Number(gone.logIndex)} of block ${gone.blockHash}\n`));
+    const named = logsOf()
+      .slice(1, 6)
+      .map((l) => ` {4}missing: log ${Number(l.logIndex)} of block ${l.blockHash}\n`)
+      .join("");
+    assert.match(stdout, new RegExp(`logs match the receipts; 7 missing, 0 extra, 0 changed\n${named} {4}and 2 more missing\n`));
     assert.match(stdout, /\ncheck: 2 of 2 blocks match their hashes/);
   } finally {
-    dropLog = false;
+    dropLogs = 0;
+  }
+});
+
+test("eth_getLogs isn't asked when a block doesn't match: its receipts prove nothing", async () => {
+  logsAsked = 0;
+  badLog = true;
+  wrongParent = true;
+  try {
+    for (const args of [[], ["--blocks", "2"]]) {
+      const { code, stdout } = await run(...args, "--logs");
+      assert.equal(code, 1, stdout);
+      assert.match(stdout, /\neth_getLogs, blocks [\d,]+ to 26,512,904, every address: not checked: a block didn't match its hash, so its receipts prove nothing\n/);
+    }
+    assert.equal(logsAsked, 0);
+  } finally {
+    badLog = false;
+    wrongParent = false;
+  }
+});
+
+test("an eth_getLogs error leaves the blocks' report and exits 2", async () => {
+  logsError = "query returned more than 10000 results";
+  try {
+    const { code, stdout } = await run("--blocks", "2", "--logs");
+    assert.equal(code, 2, stdout);
+    assert.match(stdout, /^block 26,512,904 .*matches its hash\n/);
+    assert.match(stdout, /\neth_getLogs, blocks 26,512,903 to 26,512,904, every address: not checked: eth_getLogs: query returned more than 10000 results\n/);
+  } finally {
+    logsError = undefined;
   }
 });
 

@@ -38,6 +38,12 @@ them itself. `eth-block-check` does, and on real endpoints, on 2026-11-28:
 - **Some fields are in no root.** A receipt's `gasUsed`, a log's `logIndex`, and the transaction
   and block hashes beside them are the RPC's word alone: the receipts root covers only the running
   gas total and the logs themselves. So they're checked against those, as apps rely on them.
+- **`eth_getLogs` gave every log, for the contracts asked.** USDC's and WETH's logs over the same
+  50 blocks, 5,863 of them, were all there, unchanged, from dRPC, Tenderly, publicnode and MEV
+  Blocker. Asked for every address, none of them answered for 50 blocks, and each said so rather
+  than cut the answer short: dRPC caps an answer at 20,000 logs, MEV Blocker at 10,000, publicnode
+  wants an address, and Tenderly calls the filter invalid. A capped answer is an error here, not a
+  pass.
 
 ## Quick start
 
@@ -67,8 +73,8 @@ the three blocks, every transaction, receipt and log in them, are mainnet's.
 - `--json` prints the report as JSON.
 
 Exit codes: 0 when every block matches its hash, and with `--logs` every log matches, 1 when one
-doesn't, and 2 when it couldn't
-check: an RPC that doesn't answer, or bad arguments.
+doesn't, and 2 when it couldn't check: an RPC that doesn't answer, an `eth_getLogs` it refuses or
+caps, or bad arguments.
 
 ## What it does
 
@@ -89,11 +95,14 @@ check: an RPC that doesn't answer, or bad arguments.
   at 131,072 gas each, must add up to the header's blob gas, from Cancun on.
 - **Parents by hash**: with `--blocks`, each parent is asked for by the parent hash of the block
   before it, and must be that block.
-- **eth_getLogs, with `--logs`**: asked for the checked blocks' numbers, oldest to newest, and the
-  addresses given, if any. Each log it serves must be one of those blocks' receipts' logs, at the
-  same block hash and index, with the same address, topics, data and transaction, and served
-  once; each log the receipts hold for those addresses must be served. Missing, extra and changed
-  logs are each counted and named.
+- **eth_getLogs, with `--logs`**: asked once every block matched its hash, since until then their
+  receipts prove nothing, for those blocks' numbers, oldest to newest, and the addresses given,
+  if any. Each log it serves must be one of those receipts' logs, at the same block hash and
+  index, with the same address, topics, data, transaction and block number, not marked removed,
+  and served once; each log the receipts hold for those addresses must be served. Hex is compared
+  in either case, as the roots decode it. Missing, extra and changed logs are each counted, and
+  the first five of each named; `--json` has them all. When `eth_getLogs` refuses or caps the
+  answer, the blocks' report stands and the logs read as not checked.
 - **Asking again**: an RPC that answers 429 or 5xx, or whose backend dropped the block's history
   (EIP-4444), is asked again, up to three times.
 
@@ -110,20 +119,23 @@ check: an RPC that doesn't answer, or bad arguments.
     withdrawal, the header's gas, bloom or uncles hash. Each fails where it should, and only
     there. A transaction type this doesn't know leaves the transactions root unchecked.
 - **eth_getLogs answers** against the two Prague blocks' logs: all of them, one address's in
-  either case, and then one left out, one served twice, one from another block, and one each
-  with its data, a topic, its transaction or its address changed. Each is named where it is.
+  either case, all of them in uppercase hex, and then one left out, one served twice, one from
+  another block, and one each with its data, a topic, its transaction, its address, its
+  transaction index or its block number changed, or marked removed. Each is named where it is.
 - **End to end**: the CLI runs against a fake RPC serving those blocks:
   - the newest block and its parent match, by number and by hash, and `--json` prints them;
   - a changed log exits 1 naming the receipts root, and a parent that isn't the one asked for
     breaks the chain;
-  - `--logs` matches over both blocks, of every address or one, and a log left out exits 1 and
-    is named;
+  - `--logs` matches over both blocks, of every address or one; seven logs left out exit 1, the
+    first five named; a block that doesn't match leaves `eth_getLogs` unasked; and an
+    `eth_getLogs` error keeps the blocks' report and exits 2;
   - a rate-limited RPC, and one whose backend dropped the history, are asked again;
   - bad arguments, a missing block, an empty reply and an unreachable RPC exit 2.
-- **Mutation testing**: fifty-two deliberate bugs were planted one at a time, and the tests caught
+- **Mutation testing**: sixty-one deliberate bugs were planted one at a time, and the tests caught
   every one.
 - **Live**, on 2026-11-28: blocks 26,512,851 to 26,512,900 matched on dRPC, Tenderly and
-  Flashbots, and blocks 4,000,000, 12,300,000 and 15,537,394, the merge's first, on publicnode.
+  Flashbots, and blocks 4,000,000, 12,300,000 and 15,537,394, the merge's first, on publicnode;
+  `eth_getLogs` gave all 5,863 of USDC's and WETH's logs in those 50 blocks on four RPCs.
 
 ## Limits
 
