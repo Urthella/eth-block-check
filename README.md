@@ -13,7 +13,9 @@ and no library. For each block, `eth-block-check`:
    each log's index and transaction, and the header's blob gas against the blobs.
 
 With `--blocks N` it walks back through the parents by hash, so one hash you trust vouches for
-every block behind it. It exits 1 if anything doesn't match.
+every block behind it. With `--logs` it also asks `eth_getLogs` for those blocks, the way an app
+does, and checks the answer against the receipts it just checked: every log there, unchanged,
+and nothing else. It exits 1 if anything doesn't match.
 
 ## Why
 
@@ -60,9 +62,12 @@ the three blocks, every transaction, receipt and log in them, are mainnet's.
 - `--blocks N` checks it and its parents, N in all: 1 by default, up to 1,000.
 - `--rpc URL` picks the RPC: `https://ethereum-rpc.publicnode.com` by default. It needs
   `eth_getBlockByNumber`, `eth_getBlockByHash` and `eth_getBlockReceipts`.
+- `--logs` also checks `eth_getLogs` over those blocks; `--address ADDRESS` narrows it to that
+  contract's logs, and can be given more than once.
 - `--json` prints the report as JSON.
 
-Exit codes: 0 when every block matches its hash, 1 when one doesn't, and 2 when it couldn't
+Exit codes: 0 when every block matches its hash, and with `--logs` every log matches, 1 when one
+doesn't, and 2 when it couldn't
 check: an RPC that doesn't answer, or bad arguments.
 
 ## What it does
@@ -84,6 +89,11 @@ check: an RPC that doesn't answer, or bad arguments.
   at 131,072 gas each, must add up to the header's blob gas, from Cancun on.
 - **Parents by hash**: with `--blocks`, each parent is asked for by the parent hash of the block
   before it, and must be that block.
+- **eth_getLogs, with `--logs`**: asked for the checked blocks' numbers, oldest to newest, and the
+  addresses given, if any. Each log it serves must be one of those blocks' receipts' logs, at the
+  same block hash and index, with the same address, topics, data and transaction, and served
+  once; each log the receipts hold for those addresses must be served. Missing, extra and changed
+  logs are each counted and named.
 - **Asking again**: an RPC that answers 429 or 5xx, or whose backend dropped the block's history
   (EIP-4444), is asked again, up to three times.
 
@@ -99,13 +109,18 @@ check: an RPC that doesn't answer, or bad arguments.
     receipt of another block, a receipt's gas, a transaction's value or index, a blob, a
     withdrawal, the header's gas, bloom or uncles hash. Each fails where it should, and only
     there. A transaction type this doesn't know leaves the transactions root unchecked.
+- **eth_getLogs answers** against the two Prague blocks' logs: all of them, one address's in
+  either case, and then one left out, one served twice, one from another block, and one each
+  with its data, a topic, its transaction or its address changed. Each is named where it is.
 - **End to end**: the CLI runs against a fake RPC serving those blocks:
   - the newest block and its parent match, by number and by hash, and `--json` prints them;
   - a changed log exits 1 naming the receipts root, and a parent that isn't the one asked for
     breaks the chain;
+  - `--logs` matches over both blocks, of every address or one, and a log left out exits 1 and
+    is named;
   - a rate-limited RPC, and one whose backend dropped the history, are asked again;
   - bad arguments, a missing block, an empty reply and an unreachable RPC exit 2.
-- **Mutation testing**: forty deliberate bugs were planted one at a time, and the tests caught
+- **Mutation testing**: fifty-two deliberate bugs were planted one at a time, and the tests caught
   every one.
 - **Live**, on 2026-11-28: blocks 26,512,851 to 26,512,900 matched on dRPC, Tenderly and
   Flashbots, and blocks 4,000,000, 12,300,000 and 15,537,394, the merge's first, on publicnode.
@@ -121,6 +136,9 @@ check: an RPC that doesn't answer, or bad arguments.
 - **Uncles aren't checked.** A block from before the merge that has some reports them as not
   checked.
 - **A transaction type it doesn't know** leaves the transactions root unchecked.
+- **`eth_getLogs` is asked by block number**, as apps ask it. If the chain reorganizes between
+  fetching the blocks and asking for their logs, logs of the new blocks read as extra and the
+  old ones' as missing: `--block finalized` avoids that.
 
 ## License
 

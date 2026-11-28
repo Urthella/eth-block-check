@@ -84,4 +84,6 @@ export class Rpc {
   block = (block: string) => this.call<Block>(/^0x[0-9a-fA-F]{64}$/.test(block) ? "eth_getBlockByHash" : "eth_getBlockByNumber", [block, true]);
   /** Asked by hash, so they're the receipts of that block and not of another at its height. */
   receipts = (hash: string) => this.call<Receipt[]>("eth_getBlockReceipts", [hash]);
+  /** The logs of blocks `from` to `to`, of these addresses or, with none, of every address. */
+  logs = (from: string, to: string, addresses: string[]) => this.call<Log[]>("eth_getLogs", [{ fromBlock: from, toBlock: to, ...(addresses.length ? { address: addresses } : {}) }]);
 }

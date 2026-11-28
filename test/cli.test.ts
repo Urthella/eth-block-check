@@ -23,6 +23,8 @@ let badLog = false;
 let wrongParent = false;
 /** Answer with an empty body, as one public RPC does. */
 let empty = false;
+/** Leave the second log out of eth_getLogs' answer. */
+let dropLog = false;
 
 const server = createServer(async (request, response) => {
   let body = "";
@@ -45,6 +47,14 @@ const server = createServer(async (request, response) => {
     const receipts = structuredClone(find((b) => b.hash === params[0])?.receipts ?? null);
     if (badLog && params[0] === prague.block.hash) receipts!.find((r) => r.logs.length)!.logs[0].data += "00";
     return reply(receipts);
+  }
+  if (method === "eth_getLogs") {
+    const { fromBlock, toBlock, address } = params[0];
+    const wanted = address?.map((a: string) => a.toLowerCase());
+    const inRange = blocks.filter((b) => BigInt(b.block.number) >= BigInt(fromBlock) && BigInt(b.block.number) <= BigInt(toBlock));
+    const logs = inRange.sort((a, b) => Number(BigInt(a.block.number) - BigInt(b.block.number))).flatMap((b) => b.receipts.flatMap((r) => r.logs)).filter((l) => !wanted || wanted.includes(l.address.toLowerCase()));
+    if (dropLog) logs.splice(1, 1);
+    return reply(logs);
   }
   reply(null, `the method ${method} does not exist`);
 });
@@ -99,6 +109,32 @@ test("a parent that isn't the one asked for breaks the chain, exit 1", async () 
   }
 });
 
+const logsOf = (address?: string) => [prague, parent].flatMap((b) => b.receipts.flatMap((r) => r.logs)).filter((l) => !address || l.address === address);
+
+test("--logs checks eth_getLogs over the blocks against their receipts, by address too", async () => {
+  const every = await run("--blocks", "2", "--logs");
+  assert.equal(every.code, 0, every.stderr);
+  assert.match(every.stdout, new RegExp(`\neth_getLogs, blocks 26,512,903 to 26,512,904, every address: ${logsOf().length.toLocaleString("en-US")} of ${logsOf().length.toLocaleString("en-US")} logs match the receipts\n`));
+  const address = logsOf()[0].address;
+  const one = await run("--blocks", "2", "--logs", "--address", address.toUpperCase().replace("0X", "0x"), "--json");
+  assert.equal(one.code, 0, one.stderr);
+  const { logs } = JSON.parse(one.stdout);
+  assert.deepEqual([logs.expected, logs.served, logs.missing, logs.extra, logs.changed], [logsOf(address).length, logsOf(address).length, [], [], []]);
+});
+
+test("a log eth_getLogs leaves out exits 1 and is named", async () => {
+  dropLog = true;
+  try {
+    const { code, stdout } = await run("--blocks", "2", "--logs");
+    assert.equal(code, 1, stdout);
+    const gone = [parent, prague].flatMap((b) => b.receipts.flatMap((r) => r.logs))[1];
+    assert.match(stdout, new RegExp(`logs match the receipts; 1 missing, 0 extra, 0 changed\n {4}missing: log ${Number(gone.logIndex)} of block ${gone.blockHash}\n`));
+    assert.match(stdout, /\ncheck: 2 of 2 blocks match their hashes/);
+  } finally {
+    dropLog = false;
+  }
+});
+
 test("a rate-limited RPC, and one whose backend dropped the history, are asked again", async () => {
   rateLimits = 2;
   pruned = 1;
@@ -108,7 +144,8 @@ test("a rate-limited RPC, and one whose backend dropped the history, are asked a
 });
 
 test("bad arguments, a block the RPC doesn't have and an unreachable RPC exit 2", async () => {
-  for (const args of [["--blocks", "0"], ["--blocks", "1001"], ["--block", "pending"], ["--block", "0x1234"], ["--depth", "1"]]) {
+  const address = `0x${"ab".repeat(20)}`;
+  for (const args of [["--blocks", "0"], ["--blocks", "1001"], ["--block", "pending"], ["--block", "0x1234"], ["--depth", "1"], ["--address", address], ["--logs", "--address", "0x12"]]) {
     const bad = await run(...args);
     assert.equal(bad.code, 2, `${args}: ${bad.stderr}`);
     assert.match(bad.stderr, /usage: eth-block-check/);
