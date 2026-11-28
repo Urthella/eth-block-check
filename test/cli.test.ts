@@ -1,0 +1,127 @@
+// Runs the real CLI against a fake RPC serving the saved blocks, which can be told to misbehave.
+
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
+
+import type { Block, Receipt } from "../src/rpc.ts";
+
+const MAIN = fileURLToPath(new URL("../src/main.ts", import.meta.url));
+const { blocks }: { blocks: { name: string; block: Block; receipts: Receipt[] }[] } = JSON.parse(gunzipSync(readFileSync(new URL("fixtures/mainnet.json.gz", import.meta.url))).toString());
+const [byzantium, prague, parent] = ["pre-Byzantium", "Prague", "Prague parent"].map((n) => blocks.find((b) => b.name === n)!);
+
+let rateLimits = 0;
+let pruned = 0;
+/** Change a log's data in the Prague block's receipts. */
+let badLog = false;
+/** Answer the Prague block's parent hash with another block. */
+let wrongParent = false;
+/** Answer with an empty body, as one public RPC does. */
+let empty = false;
+
+const server = createServer(async (request, response) => {
+  let body = "";
+  for await (const chunk of request) body += chunk;
+  if (empty) return response.writeHead(200).end();
+  const { method, params } = JSON.parse(body);
+  const reply = (result: unknown, error?: string) => response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(error ? { jsonrpc: "2.0", id: 1, error: { code: -32000, message: error } } : { jsonrpc: "2.0", id: 1, result }));
+  if (rateLimits > 0) {
+    rateLimits--;
+    return response.writeHead(429).end("Too Many Requests");
+  }
+  if (pruned > 0 && method === "eth_getBlockReceipts") {
+    pruned--;
+    return reply(null, "pruned history unavailable");
+  }
+  const find = (pick: (b: Block) => boolean) => blocks.find((b) => pick(b.block));
+  if (method === "eth_getBlockByNumber") return reply((params[0] === "latest" ? prague : find((b) => b.number === params[0]))?.block ?? null);
+  if (method === "eth_getBlockByHash") return reply((wrongParent && params[0] === prague.block.parentHash ? byzantium : find((b) => b.hash === params[0]))?.block ?? null);
+  if (method === "eth_getBlockReceipts") {
+    const receipts = structuredClone(find((b) => b.hash === params[0])?.receipts ?? null);
+    if (badLog && params[0] === prague.block.hash) receipts!.find((r) => r.logs.length)!.logs[0].data += "00";
+    return reply(receipts);
+  }
+  reply(null, `the method ${method} does not exist`);
+});
+await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+server.unref();
+const RPC = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+function run(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(process.execPath, [MAIN, "--rpc", RPC, ...args], { maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => resolve({ code: error ? Number(error.code) : 0, stdout, stderr }));
+  });
+}
+
+test("the newest block and its parent match their hashes, linked, exit 0", async () => {
+  const { code, stdout, stderr } = await run("--blocks", "2");
+  assert.equal(code, 0, stderr);
+  const lines = stdout.trim().split("\n");
+  assert.match(lines[0], new RegExp(`^block 26,512,904 ${prague.block.hash}: 167 transactions, 167 receipts, [\\d,]+ logs, 16 withdrawals: matches its hash$`));
+  assert.match(lines[1], /^block 26,512,903 /);
+  assert.equal(lines[2], `check: 2 of 2 blocks match their hashes, blocks 26,512,903 to 26,512,904 linked by their parent hashes; compare ${prague.block.hash} with a source you trust`);
+});
+
+test("--block picks a block by number or hash, and --json prints the report", async () => {
+  const { code, stdout, stderr } = await run("--block", "4000000", "--json");
+  assert.equal(code, 0, stderr);
+  const report = JSON.parse(stdout);
+  assert.deepEqual([report.blocks.length, report.blocks[0].number, report.blocks[0].problems, report.newest], [1, 4_000_000, [], byzantium.block.hash]);
+  const byHash = await run("--block", parent.block.hash);
+  assert.match(byHash.stdout, /^block 26,512,903 .*matches its hash\n/);
+});
+
+test("a changed log exits 1 and says which root", async () => {
+  badLog = true;
+  try {
+    const { code, stdout } = await run();
+    assert.equal(code, 1, stdout);
+    assert.match(stdout, /: 1 problems\n {4}the receipts build the root 0x[0-9a-f]{64}, not the header's receiptsRoot 0x[0-9a-f]{64}\n/);
+    assert.match(stdout, /\ncheck: 0 of 1 blocks match their hashes;/);
+  } finally {
+    badLog = false;
+  }
+});
+
+test("a parent that isn't the one asked for breaks the chain, exit 1", async () => {
+  wrongParent = true;
+  try {
+    const { code, stdout } = await run("--blocks", "2");
+    assert.equal(code, 1, stdout);
+    assert.match(stdout, new RegExp(`\nblock 4,000,000 .*: 1 problems\n {4}asked for ${prague.block.parentHash}, the parent of the block before, the node gave this block\n`));
+  } finally {
+    wrongParent = false;
+  }
+});
+
+test("a rate-limited RPC, and one whose backend dropped the history, are asked again", async () => {
+  rateLimits = 2;
+  pruned = 1;
+  const { code, stderr } = await run();
+  assert.equal(code, 0, stderr);
+  assert.deepEqual([rateLimits, pruned], [0, 0]);
+});
+
+test("bad arguments, a block the RPC doesn't have and an unreachable RPC exit 2", async () => {
+  for (const args of [["--blocks", "0"], ["--blocks", "1001"], ["--block", "pending"], ["--block", "0x1234"], ["--depth", "1"]]) {
+    const bad = await run(...args);
+    assert.equal(bad.code, 2, `${args}: ${bad.stderr}`);
+    assert.match(bad.stderr, /usage: eth-block-check/);
+  }
+  const missing = await run("--block", "5");
+  assert.deepEqual([missing.code, missing.stderr.trim()], [2, "eth-block-check: eth_getBlockByNumber: no result"]);
+  empty = true;
+  try {
+    const blank = await run();
+    assert.deepEqual([blank.code, blank.stderr.trim()], [2, "eth-block-check: eth_getBlockByNumber: a 0-byte reply that isn't JSON"]);
+  } finally {
+    empty = false;
+  }
+  const closed = await new Promise<number>((resolve) => execFile(process.execPath, [MAIN, "--rpc", "http://127.0.0.1:1"], (error) => resolve(error ? Number(error.code) : 0)));
+  assert.equal(closed, 2);
+});
