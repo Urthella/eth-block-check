@@ -23,6 +23,11 @@ let badLog = false;
 let wrongParent = false;
 /** Answer with an empty body, as one public RPC does. */
 let empty = false;
+/** Leave this many logs, from the second on, out of eth_getLogs' answer. */
+let dropLogs = 0;
+/** Answer eth_getLogs with this error. */
+let logsError: string | undefined;
+let logsAsked = 0;
 
 const server = createServer(async (request, response) => {
   let body = "";
@@ -45,6 +50,16 @@ const server = createServer(async (request, response) => {
     const receipts = structuredClone(find((b) => b.hash === params[0])?.receipts ?? null);
     if (badLog && params[0] === prague.block.hash) receipts!.find((r) => r.logs.length)!.logs[0].data += "00";
     return reply(receipts);
+  }
+  if (method === "eth_getLogs") {
+    logsAsked++;
+    if (logsError) return reply(null, logsError);
+    const { fromBlock, toBlock, address } = params[0];
+    const wanted = address?.map((a: string) => a.toLowerCase());
+    const inRange = blocks.filter((b) => BigInt(b.block.number) >= BigInt(fromBlock) && BigInt(b.block.number) <= BigInt(toBlock));
+    const logs = inRange.sort((a, b) => Number(BigInt(a.block.number) - BigInt(b.block.number))).flatMap((b) => b.receipts.flatMap((r) => r.logs)).filter((l) => !wanted || wanted.includes(l.address.toLowerCase()));
+    logs.splice(1, dropLogs);
+    return reply(logs);
   }
   reply(null, `the method ${method} does not exist`);
 });
@@ -99,6 +114,65 @@ test("a parent that isn't the one asked for breaks the chain, exit 1", async () 
   }
 });
 
+/** The two Prague blocks' logs, oldest first, as eth_getLogs serves them. */
+const logsOf = (address?: string) => [parent, prague].flatMap((b) => b.receipts.flatMap((r) => r.logs)).filter((l) => !address || l.address === address);
+
+test("--logs checks eth_getLogs over the blocks against their receipts, by address too", async () => {
+  const every = await run("--blocks", "2", "--logs");
+  assert.equal(every.code, 0, every.stderr);
+  assert.match(every.stdout, new RegExp(`\neth_getLogs, blocks 26,512,903 to 26,512,904, every address: ${logsOf().length.toLocaleString("en-US")} of ${logsOf().length.toLocaleString("en-US")} logs match the receipts\n`));
+  const address = logsOf()[0].address;
+  const one = await run("--blocks", "2", "--logs", "--address", address.toUpperCase().replace("0X", "0x"), "--json");
+  assert.equal(one.code, 0, one.stderr);
+  const { result } = JSON.parse(one.stdout).logs;
+  assert.deepEqual([result.expected, result.served, result.missing, result.extra, result.changed], [logsOf(address).length, logsOf(address).length, [], [], []]);
+});
+
+test("logs eth_getLogs leaves out exit 1, the first five named", async () => {
+  dropLogs = 7;
+  try {
+    const { code, stdout } = await run("--blocks", "2", "--logs");
+    assert.equal(code, 1, stdout);
+    const named = logsOf()
+      .slice(1, 6)
+      .map((l) => ` {4}missing: log ${Number(l.logIndex)} of block ${l.blockHash}\n`)
+      .join("");
+    assert.match(stdout, new RegExp(`logs match the receipts; 7 missing, 0 extra, 0 changed\n${named} {4}and 2 more missing\n`));
+    assert.match(stdout, /\ncheck: 2 of 2 blocks match their hashes/);
+  } finally {
+    dropLogs = 0;
+  }
+});
+
+test("eth_getLogs isn't asked when a block doesn't match: its receipts prove nothing", async () => {
+  logsAsked = 0;
+  badLog = true;
+  wrongParent = true;
+  try {
+    for (const args of [[], ["--blocks", "2"]]) {
+      const { code, stdout } = await run(...args, "--logs");
+      assert.equal(code, 1, stdout);
+      assert.match(stdout, /\neth_getLogs, blocks [\d,]+ to 26,512,904, every address: not checked: a block didn't match its hash, so its receipts prove nothing\n/);
+    }
+    assert.equal(logsAsked, 0);
+  } finally {
+    badLog = false;
+    wrongParent = false;
+  }
+});
+
+test("an eth_getLogs error leaves the blocks' report and exits 2", async () => {
+  logsError = "query returned more than 10000 results";
+  try {
+    const { code, stdout } = await run("--blocks", "2", "--logs");
+    assert.equal(code, 2, stdout);
+    assert.match(stdout, /^block 26,512,904 .*matches its hash\n/);
+    assert.match(stdout, /\neth_getLogs, blocks 26,512,903 to 26,512,904, every address: not checked: eth_getLogs: query returned more than 10000 results\n/);
+  } finally {
+    logsError = undefined;
+  }
+});
+
 test("a rate-limited RPC, and one whose backend dropped the history, are asked again", async () => {
   rateLimits = 2;
   pruned = 1;
@@ -108,7 +182,8 @@ test("a rate-limited RPC, and one whose backend dropped the history, are asked a
 });
 
 test("bad arguments, a block the RPC doesn't have and an unreachable RPC exit 2", async () => {
-  for (const args of [["--blocks", "0"], ["--blocks", "1001"], ["--block", "pending"], ["--block", "0x1234"], ["--depth", "1"]]) {
+  const address = `0x${"ab".repeat(20)}`;
+  for (const args of [["--blocks", "0"], ["--blocks", "1001"], ["--block", "pending"], ["--block", "0x1234"], ["--depth", "1"], ["--address", address], ["--logs", "--address", "0x12"]]) {
     const bad = await run(...args);
     assert.equal(bad.code, 2, `${args}: ${bad.stderr}`);
     assert.match(bad.stderr, /usage: eth-block-check/);

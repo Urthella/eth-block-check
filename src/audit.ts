@@ -1,6 +1,7 @@
 // Fetches a block and its parents by hash, checks each, and sums up.
 
 import { type BlockResult, checkBlock } from "./check.ts";
+import { type LogsResult, checkLogs, logsMatch } from "./logs.ts";
 import type { Block, Receipt, Rpc } from "./rpc.ts";
 
 export interface Fetched {
@@ -23,10 +24,22 @@ export async function collect(rpc: Rpc, id: string, count: number): Promise<Fetc
   return fetched;
 }
 
+export interface LogsReport {
+  from: number;
+  to: number;
+  /** The addresses asked for; none means every log. */
+  addresses: string[];
+  result?: LogsResult;
+  /** Why eth_getLogs wasn't checked, when it wasn't. */
+  notChecked?: string;
+}
+
 export interface Report {
   blocks: BlockResult[];
   /** The newest block's hash: what links every block here, and what to compare with a source you trust. */
   newest: string;
+  /** With --logs. */
+  logs?: LogsReport;
 }
 
 export function audit(fetched: Fetched[]): Report {
@@ -39,9 +52,30 @@ export function audit(fetched: Fetched[]): Report {
   return { blocks, newest: fetched[0].block.hash };
 }
 
-export const exitCode = (report: Report) => (report.blocks.some((b) => b.problems.length) ? 1 : 0);
+/**
+ * Asks eth_getLogs for the blocks' numbers and checks the answer against their receipts' logs,
+ * only once every block matched its hash: until then, the receipts prove nothing.
+ */
+export async function auditLogs(rpc: Rpc, fetched: Fetched[], blocks: BlockResult[], addresses: string[]): Promise<LogsReport> {
+  const [from, to] = [fetched.at(-1)!.block.number, fetched[0].block.number];
+  const report: LogsReport = { from: Number(from), to: Number(to), addresses };
+  if (blocks.some((b) => b.problems.length)) return { ...report, notChecked: "a block didn't match its hash, so its receipts prove nothing" };
+  try {
+    return { ...report, result: checkLogs(fetched.flatMap((f) => f.receipts), addresses, await rpc.logs(from, to, addresses)) };
+  } catch (error) {
+    // Capped or refused: the blocks' report still stands.
+    return { ...report, notChecked: (error as Error).message };
+  }
+}
+
+export function exitCode(report: Report): number {
+  if (report.blocks.some((b) => b.problems.length) || (report.logs?.result && !logsMatch(report.logs.result))) return 1;
+  return report.logs?.notChecked ? 2 : 0;
+}
 
 const number = (n: number) => n.toLocaleString("en-US");
+/** The text names this many logs of each kind; --json has them all. */
+const NAMED = 5;
 
 export function describe(report: Report): string {
   const lines: string[] = [];
@@ -54,6 +88,21 @@ export function describe(report: Report): string {
   const good = report.blocks.filter((b) => !b.problems.length).length;
   const oldest = report.blocks.at(-1)!;
   const range = report.blocks.length > 1 ? `, blocks ${number(oldest.number)} to ${number(report.blocks[0].number)} linked by their parent hashes` : "";
+  const logs = report.logs;
+  if (logs) {
+    const filter = logs.addresses.length ? `address ${logs.addresses.join(", ")}` : "every address";
+    const head = `eth_getLogs, blocks ${number(logs.from)} to ${number(logs.to)}, ${filter}`;
+    const r = logs.result;
+    if (!r) lines.push(`${head}: not checked: ${logs.notChecked}`);
+    else {
+      const counts = logsMatch(r) ? "" : `; ${r.missing.length} missing, ${r.extra.length} extra, ${r.changed.length} changed`;
+      lines.push(`${head}: ${number(r.served - r.extra.length - r.changed.length)} of ${number(r.expected)} logs match the receipts${counts}`);
+      for (const [kind, places] of [["missing", r.missing], ["extra", r.extra], ["changed", r.changed]] as const) {
+        for (const p of places.slice(0, NAMED)) lines.push(`    ${kind}: log ${p.logIndex} of block ${p.blockHash}`);
+        if (places.length > NAMED) lines.push(`    and ${number(places.length - NAMED)} more ${kind}`);
+      }
+    }
+  }
   lines.push(`check: ${number(good)} of ${number(report.blocks.length)} blocks match their hashes${range}; compare ${report.newest} with a source you trust`);
   return lines.join("\n");
 }

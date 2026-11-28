@@ -5,10 +5,10 @@
 
 import { parseArgs } from "node:util";
 
-import { audit, collect, describe, exitCode } from "./audit.ts";
+import { audit, auditLogs, collect, describe, exitCode } from "./audit.ts";
 import { Rpc } from "./rpc.ts";
 
-const USAGE = "usage: eth-block-check [--rpc URL] [--block N|HASH|latest|finalized|safe] [--blocks N] [--json]";
+const USAGE = "usage: eth-block-check [--rpc URL] [--block N|HASH|latest|finalized|safe] [--blocks N] [--logs [--address ADDRESS]...] [--json]";
 const MAX_BLOCKS = 1000;
 
 async function main(): Promise<number> {
@@ -19,6 +19,8 @@ async function main(): Promise<number> {
         rpc: { type: "string", default: "https://ethereum-rpc.publicnode.com" },
         block: { type: "string", default: "latest" },
         blocks: { type: "string", default: "1" },
+        logs: { type: "boolean" },
+        address: { type: "string", multiple: true, default: [] },
         json: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
@@ -39,8 +41,14 @@ async function main(): Promise<number> {
   const block = /^\d+$/.test(values.block) ? `0x${BigInt(values.block).toString(16)}` : values.block.toLowerCase();
   const count = /^\d+$/.test(values.blocks) ? Number(values.blocks) : 0;
   if (count < 1 || count > MAX_BLOCKS) return bad(`--blocks must be 1 to ${MAX_BLOCKS}: ${values.blocks}`);
+  if (values.address.length && !values.logs) return bad("--address narrows --logs, which isn't given");
+  const invalid = values.address.find((a) => !/^0x[0-9a-fA-F]{40}$/.test(a));
+  if (invalid) return bad(`not an address: ${invalid}`);
   try {
-    const report = audit(await collect(new Rpc(values.rpc), block, count));
+    const rpc = new Rpc(values.rpc);
+    const fetched = await collect(rpc, block, count);
+    const report = audit(fetched);
+    if (values.logs) report.logs = await auditLogs(rpc, fetched, report.blocks, values.address);
     console.log(values.json ? JSON.stringify(report, null, 2) : describe(report));
     return exitCode(report);
   } catch (error) {
